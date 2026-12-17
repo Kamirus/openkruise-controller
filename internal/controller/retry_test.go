@@ -1116,6 +1116,93 @@ var _ = Describe("RolloutTest stale-Stalled guard (retry cutoff)", func() {
 		Expect(updated.Status.Phase).NotTo(Equal(rolloutv1alpha1.RolloutTestPhaseCancelled))
 	})
 
+	setBakeFailed := func(ctx context.Context, transitionAt time.Time) {
+		GinkgoHelper()
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.kruiseRollout.Name, Namespace: f.ns}, f.kruiseRollout)).To(Succeed())
+		f.kruiseRollout.Status.Conditions = []kruiserolloutv1beta1.RolloutCondition{{
+			Type:               kuberikBakeHealthyConditionType,
+			Status:             corev1.ConditionFalse,
+			Reason:             "BakeFailed",
+			Message:            "bake failed for test",
+			LastTransitionTime: metav1.NewTime(transitionAt),
+			LastUpdateTime:     metav1.NewTime(transitionAt),
+		}}
+		Expect(k8sClient.Status().Update(ctx, f.kruiseRollout)).To(Succeed())
+	}
+
+	runningJob := func(ctx context.Context) *batchv1.Job {
+		GinkgoHelper()
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "app-test-job",
+				Namespace: f.ns,
+				Labels: map[string]string{
+					"rollout-test":                       f.rolloutTest.Name,
+					"rollout.kuberik.io/canary-revision": testRev1,
+				},
+			},
+			Spec: f.rolloutTest.Spec.JobTemplate,
+		}
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}, f.rolloutTest)).To(Succeed())
+		f.rolloutTest.Status.Phase = rolloutv1alpha1.RolloutTestPhaseRunning
+		f.rolloutTest.Status.ObservedCanaryRevision = testRev1
+		f.rolloutTest.Status.JobName = job.Name
+		Expect(k8sClient.Status().Update(ctx, f.rolloutTest)).To(Succeed())
+		return job
+	}
+
+	countJobs := func(ctx context.Context) int {
+		var jobs batchv1.JobList
+		if err := k8sClient.List(ctx, &jobs, client.InNamespace(f.ns), client.MatchingLabels{"rollout-test": f.rolloutTest.Name}); err != nil {
+			return -1
+		}
+		return len(jobs.Items)
+	}
+
+	// Regression: a retry resets the bake, but the Kruise controller can write a
+	// stale KuberikBakeHealthy=False back onto the Rollout after the stepgate
+	// clears it. Cancelling the retried test on it counted as a test failure and
+	// failed the bake again within seconds of the retry.
+	It("does NOT delete an existing Job when KuberikBakeHealthy=False predates retry cutoff", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-1*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		setBakeFailed(ctx, time.Now().Add(-30*time.Minute))
+		runningJob(ctx)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(countJobs(ctx)).To(Equal(1))
+		updated := &rolloutv1alpha1.RolloutTest{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}, updated)).To(Succeed())
+		Expect(updated.Status.Phase).NotTo(Equal(rolloutv1alpha1.RolloutTestPhaseCancelled))
+	})
+
+	It("DOES delete an existing Job when KuberikBakeHealthy=False postdates retry cutoff", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-30*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		setBakeFailed(ctx, time.Now().Add(-5*time.Second))
+		runningJob(ctx)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() int { return countJobs(ctx) }).Should(Equal(0))
+		updated := &rolloutv1alpha1.RolloutTest{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}, updated)).To(Succeed())
+		Expect(updated.Status.Phase).To(Equal(rolloutv1alpha1.RolloutTestPhaseCancelled))
+	})
+
+	It("creates a Job for a reset test when KuberikBakeHealthy=False predates retry cutoff", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-1*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		setBakeFailed(ctx, time.Now().Add(-30*time.Minute))
+		markTestPhase(ctx, rolloutv1alpha1.RolloutTestPhaseWaitingForStep)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(countJobs(ctx)).To(Equal(1))
+	})
+
 	It("DOES delete an existing Job when Stalled is fresh (job-exists branch)", func() {
 		retryAt := time.Now().Add(-30 * time.Minute)
 		stallAt := time.Now().Add(-5 * time.Second)
