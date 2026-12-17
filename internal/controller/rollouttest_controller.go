@@ -692,7 +692,7 @@ func (r *RolloutTestReconciler) lookupKuberikRetryCutoff(ctx context.Context, ro
 // it explicitly here instead of relying on isRolloutStalled.
 func (r *RolloutTestReconciler) isBakeFailed(rollout *kruiserolloutv1beta1.Rollout) bool {
 	for _, condition := range rollout.Status.Conditions {
-		if condition.Type == kruiserolloutv1beta1.RolloutConditionType("KuberikBakeHealthy") &&
+		if condition.Type == kuberikBakeHealthyConditionType &&
 			condition.Status == corev1.ConditionFalse {
 			return true
 		}
@@ -711,26 +711,12 @@ func (r *RolloutTestReconciler) isFreshBakeFailure(ctx context.Context, rollout 
 		return false
 	}
 	retryCutoff := r.lookupKuberikRetryCutoff(ctx, rollout)
-	if bakeFailedBefore(rollout, retryCutoff) {
+	if conditionAtOrBefore(rollout, kuberikBakeHealthyConditionType, corev1.ConditionFalse, retryCutoff) {
 		logf.FromContext(ctx).Info("Kuberik bake failure predates retry, ignoring it",
 			"retryCutoff", retryCutoff.Format(time.RFC3339))
 		return false
 	}
 	return true
-}
-
-// bakeFailedBefore reports whether KuberikBakeHealthy=False transitioned at or
-// before cutoff, with the same <= semantics as stalledBefore.
-func bakeFailedBefore(rollout *kruiserolloutv1beta1.Rollout, cutoff *metav1.Time) bool {
-	if cutoff == nil {
-		return false
-	}
-	for _, c := range rollout.Status.Conditions {
-		if c.Type == kuberikBakeHealthyConditionType && c.Status == corev1.ConditionFalse {
-			return !cutoff.Time.Before(c.LastTransitionTime.Time)
-		}
-	}
-	return false
 }
 
 // isRolloutStalled checks if the rollout is in a stalled state

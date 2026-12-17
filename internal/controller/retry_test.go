@@ -1119,14 +1119,20 @@ var _ = Describe("RolloutTest stale-Stalled guard (retry cutoff)", func() {
 	setBakeFailed := func(ctx context.Context, transitionAt time.Time) {
 		GinkgoHelper()
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.kruiseRollout.Name, Namespace: f.ns}, f.kruiseRollout)).To(Succeed())
-		f.kruiseRollout.Status.Conditions = []kruiserolloutv1beta1.RolloutCondition{{
+		conditions := []kruiserolloutv1beta1.RolloutCondition{}
+		for _, c := range f.kruiseRollout.Status.Conditions {
+			if c.Type != kuberikBakeHealthyConditionType {
+				conditions = append(conditions, c)
+			}
+		}
+		f.kruiseRollout.Status.Conditions = append(conditions, kruiserolloutv1beta1.RolloutCondition{
 			Type:               kuberikBakeHealthyConditionType,
 			Status:             corev1.ConditionFalse,
 			Reason:             "BakeFailed",
 			Message:            "bake failed for test",
 			LastTransitionTime: metav1.NewTime(transitionAt),
 			LastUpdateTime:     metav1.NewTime(transitionAt),
-		}}
+		})
 		Expect(k8sClient.Status().Update(ctx, f.kruiseRollout)).To(Succeed())
 	}
 
@@ -1203,6 +1209,63 @@ var _ = Describe("RolloutTest stale-Stalled guard (retry cutoff)", func() {
 		Expect(countJobs(ctx)).To(Equal(1))
 	})
 
+	It("does NOT delete an existing Job when KuberikBakeHealthy=False equals retry cutoff (same-second race)", func() {
+		sameSecond := time.Now().Add(-1 * time.Minute)
+		f.setKuberikRetry(ctx, sameSecond, rolloutv1alpha1.RetryModeRetry)
+		setBakeFailed(ctx, sameSecond)
+		runningJob(ctx)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(countJobs(ctx)).To(Equal(1))
+	})
+
+	// Kruise restores Stalled and KuberikBakeHealthy=False together, so the
+	// stale-Stalled guard must still apply when the bake failure is stale too.
+	It("does NOT delete an existing Job when both Stalled and KuberikBakeHealthy=False predate retry cutoff", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-1*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		f.setStalled(ctx, "KuberikRolloutBakeFailed", time.Now().Add(-30*time.Minute))
+		setBakeFailed(ctx, time.Now().Add(-30*time.Minute))
+		runningJob(ctx)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(countJobs(ctx)).To(Equal(1))
+		updated := &rolloutv1alpha1.RolloutTest{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}, updated)).To(Succeed())
+		Expect(updated.Status.Phase).NotTo(Equal(rolloutv1alpha1.RolloutTestPhaseCancelled))
+	})
+
+	It("DOES delete an existing Job when Stalled is fresh and KuberikBakeHealthy=False is stale", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-30*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		f.setStalled(ctx, "KuberikRolloutBakeFailed", time.Now().Add(-5*time.Second))
+		setBakeFailed(ctx, time.Now().Add(-1*time.Hour))
+		runningJob(ctx)
+
+		_, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() int { return countJobs(ctx) }).Should(Equal(0))
+		updated := &rolloutv1alpha1.RolloutTest{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}, updated)).To(Succeed())
+		Expect(updated.Status.Phase).To(Equal(rolloutv1alpha1.RolloutTestPhaseCancelled))
+		Expect(updated.Status.Conditions).To(ContainElement(HaveField("Message", ContainSubstring("rollout is stalled"))))
+	})
+
+	It("does NOT create a Job when KuberikBakeHealthy=False postdates retry cutoff", func() {
+		f.setKuberikRetry(ctx, time.Now().Add(-30*time.Minute), rolloutv1alpha1.RetryModeRetry)
+		setBakeFailed(ctx, time.Now().Add(-5*time.Second))
+		markTestPhase(ctx, rolloutv1alpha1.RolloutTestPhaseWaitingForStep)
+
+		result, err := f.testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: f.rolloutTest.Name, Namespace: f.ns}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).NotTo(BeZero())
+
+		Expect(countJobs(ctx)).To(Equal(0))
+	})
+
 	It("DOES delete an existing Job when Stalled is fresh (job-exists branch)", func() {
 		retryAt := time.Now().Add(-30 * time.Minute)
 		stallAt := time.Now().Add(-5 * time.Second)
@@ -1240,5 +1303,46 @@ var _ = Describe("RolloutTest stale-Stalled guard (retry cutoff)", func() {
 			}
 			return len(jobs.Items)
 		}).Should(Equal(0))
+	})
+})
+
+var _ = Describe("syncBakeHealthCondition retry re-stamp", func() {
+	r := &RolloutStepGateReconciler{}
+	msg := "bake failed for test"
+	rolloutWithBakeFailed := func(at time.Time) *kruiserolloutv1beta1.Rollout {
+		return &kruiserolloutv1beta1.Rollout{Status: kruiserolloutv1beta1.RolloutStatus{
+			Conditions: []kruiserolloutv1beta1.RolloutCondition{{
+				Type:               kuberikBakeHealthyConditionType,
+				Status:             corev1.ConditionFalse,
+				Reason:             "BakeFailed",
+				Message:            msg,
+				LastTransitionTime: metav1.NewTime(at),
+				LastUpdateTime:     metav1.NewTime(at),
+			}},
+		}}
+	}
+
+	// A bake that fails again after a retry with the same message must get a
+	// new transition time, or the RolloutTest controller treats it as stale.
+	It("re-stamps a matching failure that predates the retry", func() {
+		old := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+		rollout := rolloutWithBakeFailed(old)
+		cutoff := metav1.NewTime(time.Now().Add(-1 * time.Minute))
+
+		Expect(r.syncBakeHealthCondition(rollout, true, msg, &cutoff)).To(BeTrue())
+		Expect(rollout.Status.Conditions[0].LastTransitionTime.Time).To(BeTemporally(">", cutoff.Time))
+	})
+
+	It("leaves a matching failure that postdates the retry alone", func() {
+		rollout := rolloutWithBakeFailed(time.Now().Add(-5 * time.Second))
+		cutoff := metav1.NewTime(time.Now().Add(-30 * time.Minute))
+
+		Expect(r.syncBakeHealthCondition(rollout, true, msg, &cutoff)).To(BeFalse())
+	})
+
+	It("leaves a matching failure alone when no retry is recorded", func() {
+		rollout := rolloutWithBakeFailed(time.Now().Add(-30 * time.Minute))
+
+		Expect(r.syncBakeHealthCondition(rollout, true, msg, nil)).To(BeFalse())
 	})
 })
